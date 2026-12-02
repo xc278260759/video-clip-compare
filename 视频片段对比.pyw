@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-视频片段对比 — 双轨 A/B 视频对比工具
+视频片段对比 — 双轨 A/B 视频/图片对比工具
 
 - 两条独立时间轨 A / B，可左右拖动对齐（各自设置起点）
 - 只在重叠时间段内播放与对比
 - 四种对比模式：擦除（wipe）/ 叠加（overlay）/ 差分（difference）/ 并排（side by side）
+- 支持图片（PNG/JPG/BMP/TIF/WEBP）：图片作为静帧轨，时长自动跟随另一轨视频；
+  两张图片对比时默认 10 秒静帧。可与视频混比（视频 vs 图片）。
 - 中文界面，只保留对比所需功能
 
 快捷键：空格 播放/暂停，←/→ 逐帧，Ctrl+O 打开 A，Ctrl+Shift+O 打开 B
@@ -19,12 +21,15 @@ from tkinter import filedialog, messagebox
 
 import cv2
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageOps
 
 APP_NAME = "视频片段对比"
 APP_ID = "XC.VideoClipCompare.Tool"
 VIDEO_FILTER = [
+    ("视频与图片", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mpg *.mpeg "
+                   "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
     ("视频文件", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mpg *.mpeg"),
+    ("图片文件", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
     ("所有文件", "*.*"),
 ]
 
@@ -134,6 +139,8 @@ class FileDrop(object):
 class Clip(object):
     """一路视频：路径、帧率、总帧数、按时间取帧"""
 
+    is_image = False
+
     def __init__(self, path):
         self.path = path
         self.cap = cv2.VideoCapture(path)
@@ -186,6 +193,54 @@ class Clip(object):
             self.cap.release()
         except Exception:
             pass
+
+
+class ImageClip(object):
+    """一路静帧图片：接口与 Clip 一致，frame_at 在时长内始终返回同一帧。
+
+    用 PIL 解码（支持中文路径 / EXIF 方向 / 16bit TIF 降 8bit），转成 BGR。
+    时长可跟随另一轨视频自动调整（set_duration）。
+    """
+
+    is_image = True
+
+    def __init__(self, path, duration=10.0):
+        self.path = path
+        try:
+            im = Image.open(path)
+            im = ImageOps.exif_transpose(im)
+            im = im.convert("RGB")
+        except Exception:
+            raise IOError("无法打开图片：%s" % path)
+        rgb = np.asarray(im)
+        self.frame = np.ascontiguousarray(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        self.h, self.w = self.frame.shape[:2]
+        self.fps = 25.0
+        self.set_duration(duration)
+
+    @property
+    def name(self):
+        return os.path.basename(self.path)
+
+    def set_duration(self, duration):
+        self.duration = max(1.0 / self.fps, float(duration))
+        self.total = max(1, int(round(self.duration * self.fps)))
+
+    def frame_at(self, t):
+        tol = 1.0 / self.fps
+        if t < -tol or t > self.duration + tol:
+            return None
+        return self.frame
+
+    def thumb(self, height=26):
+        h, w = self.frame.shape[:2]
+        nw = max(1, int(w * (height / float(h))))
+        nw = min(nw, 120)
+        img = cv2.resize(self.frame, (nw, height), interpolation=cv2.INTER_AREA)
+        return Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+
+    def close(self):
+        pass
 
 
 def fit_into(img, W, H):
@@ -382,7 +437,7 @@ class App(object):
         self.tc_label.pack(side="left")
 
         # 状态栏在最底，时间轴压在其上，画面占剩下的全部空间
-        self.status = tk.Label(root, text="把视频拖进窗口：先 A，后 B（也可以点“打开 A / 打开 B”）",
+        self.status = tk.Label(root, text="把视频或图片拖进窗口：先 A，后 B（也可以点“打开 A / 打开 B”）",
                                bg=C_BG, fg=C_DIM, font=FONT_S, anchor="w")
         self.status.pack(side="bottom", fill="x", padx=12, pady=(2, 6))
 
@@ -418,6 +473,7 @@ class App(object):
 
     # ---------- 打开 / 状态
     VID_EXT = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".mpg", ".mpeg")
+    IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
 
     def on_files_dropped(self, paths):
         """拖放回调在 Windows 消息里，转到 Tk 主循环再处理"""
@@ -433,9 +489,10 @@ class App(object):
             self.root.after(120, self._poll_drop)
 
     def _take_files(self, paths):
-        vids = [p for p in paths if os.path.splitext(p)[1].lower() in self.VID_EXT]
+        ok_ext = self.VID_EXT + self.IMG_EXT
+        vids = [p for p in paths if os.path.splitext(p)[1].lower() in ok_ext]
         if not vids:
-            messagebox.showwarning(APP_NAME, "只支持视频文件：\n" + "\n".join(
+            messagebox.showwarning(APP_NAME, "只支持视频或图片（PNG/JPG/BMP/TIF/WEBP）：\n" + "\n".join(
                 os.path.basename(p) for p in paths[:5]))
             return
         for p in vids:
@@ -459,7 +516,7 @@ class App(object):
 
         head = tk.Frame(dlg, bg=C_BG)
         head.pack(fill="x", padx=24, pady=(20, 16))
-        tk.Label(head, text="这条视频放到哪一轨？", bg=C_BG, fg=C_FG,
+        tk.Label(head, text="这个文件放到哪一轨？", bg=C_BG, fg=C_FG,
                  font=FONT_B, anchor="w").pack(fill="x")
         tk.Label(head, text=os.path.basename(path), bg=C_BG, fg=C_DIM, font=FONT_S,
                  wraplength=320, justify="left", anchor="w").pack(fill="x", pady=(6, 0))
@@ -482,28 +539,85 @@ class App(object):
                   cursor="hand2").pack(pady=(0, 18))
 
         dlg.bind("<Escape>", lambda e: dlg.destroy())
-        dlg.update_idletasks()
-        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
-        dlg.geometry("+%d+%d" % (max(0, self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2),
-                                 max(0, self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2)))
+        self._center_dialog(dlg)
         dlg.grab_set()
         dlg.focus_force()
         self.root.wait_window(dlg)
         return ans["v"]
 
+    def _center_dialog(self, dlg):
+        """把对话框居中到主窗口上方（Win32 强制定位）。
+
+        Tk 的 transient 子窗口在部分 DPI/多屏环境下会忽略 geometry 位置，
+        落到屏幕 (0,0)。这里先按需求尺寸摆一次，映射后用 SetWindowPos
+        按外框像素坐标强制居中，并以主窗口所在显示器的工作区夹取。
+        """
+        dlg.update_idletasks()
+        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        dlg.geometry("%dx%d+0+0" % (w, h))
+        dlg.update_idletasks()
+        try:
+            u = ctypes.windll.user32
+
+            class RECT(ctypes.Structure):
+                _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long),
+                            ("r", ctypes.c_long), ("b", ctypes.c_long)]
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", RECT),
+                            ("rcWork", RECT), ("dwFlags", ctypes.c_ulong)]
+
+            def hwnd_of(win):
+                h = u.GetParent(win.winfo_id()) or win.winfo_id()
+                return ctypes.c_void_p(h)
+
+            root_hwnd = hwnd_of(self.root)
+            rr = RECT()
+            u.GetWindowRect(root_hwnd, ctypes.byref(rr))
+
+            mon = u.MonitorFromWindow(root_hwnd, 2)  # DEFAULTTONEAREST
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            u.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi))
+            wa = mi.rcWork
+
+            dr = RECT()
+            u.GetWindowRect(hwnd_of(dlg), ctypes.byref(dr))
+            dw, dh = dr.r - dr.l, dr.b - dr.t
+            dw, dh = dw or w, dh or h
+
+            x = rr.l + (rr.r - rr.l - dw) // 2
+            y = rr.t + (rr.b - rr.t - dh) // 2
+            x = max(wa.l, min(x, wa.r - dw))
+            y = max(wa.t, min(y, wa.b - dh))
+
+            u.SetWindowPos(hwnd_of(dlg), None, x, y, 0, 0,
+                           0x0001 | 0x0004 | 0x0010)  # NOSIZE|NOZORDER|NOACTIVATE
+            return
+        except Exception:
+            pass
+        # 兜底：Tk 层定位（带尺寸，避免纯坐标被忽略）
+        rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+        fx = rx + max(0, (self.root.winfo_width() - w) // 2)
+        fy = ry + max(0, (self.root.winfo_height() - h) // 2)
+        dlg.geometry("%dx%d+%d+%d" % (w, h, fx, fy))
+
     def open_a(self):
-        p = filedialog.askopenfilename(title="选择 A 视频", filetypes=VIDEO_FILTER)
+        p = filedialog.askopenfilename(title="选择 A（视频或图片）", filetypes=VIDEO_FILTER)
         if p:
             self.load("a", p)
 
     def open_b(self):
-        p = filedialog.askopenfilename(title="选择 B 视频", filetypes=VIDEO_FILTER)
+        p = filedialog.askopenfilename(title="选择 B（视频或图片）", filetypes=VIDEO_FILTER)
         if p:
             self.load("b", p)
 
     def load(self, side, path):
         try:
-            clip = Clip(path)
+            if os.path.splitext(path)[1].lower() in self.IMG_EXT:
+                clip = ImageClip(path)
+            else:
+                clip = Clip(path)
         except Exception as e:
             messagebox.showerror(APP_NAME, "打开失败：\n%s" % e)
             return
@@ -519,6 +633,7 @@ class App(object):
             # B 默认与 A 起点对齐
             self.b_start = self.a_start if self.a else 0.0
             self.thumb_b = self._make_thumb(clip)
+        self._sync_image_duration()
         self.fit_view()
         ov = self.play_range()
         if ov:
@@ -529,6 +644,13 @@ class App(object):
         self.render()
         self.draw_timeline()
 
+    def _sync_image_duration(self):
+        """图片轨时长自动跟随另一轨视频；两轨都是图片时保持默认 10 秒"""
+        for img, other in ((self.a, self.b), (self.b, self.a)):
+            if img is not None and img.is_image and other is not None \
+                    and not other.is_image and other.duration > 0:
+                img.set_duration(other.duration)
+
     def _make_thumb(self, clip):
         im = clip.thumb(26)
         if im is None:
@@ -538,9 +660,11 @@ class App(object):
     def refresh_status(self):
         parts = []
         if self.a:
-            parts.append("A %s  %.2fs" % (self.a.name, self.a.duration))
+            tag = "（图片）" if self.a.is_image else ""
+            parts.append("A %s%s  %.2fs" % (self.a.name, tag, self.a.duration))
         if self.b:
-            parts.append("B %s  %.2fs" % (self.b.name, self.b.duration))
+            tag = "（图片）" if self.b.is_image else ""
+            parts.append("B %s%s  %.2fs" % (self.b.name, tag, self.b.duration))
         ov = self.overlap()
         if ov:
             parts.append("重叠 %.2fs" % (ov[1] - ov[0]))
@@ -551,7 +675,7 @@ class App(object):
         if self.a or self.b:
             parts.append("拖画面扫帧 · 抓红色把手移擦除线")
         else:
-            parts.append("把视频拖进窗口：先 A，后 B")
+            parts.append("把视频或图片拖进窗口：先 A，后 B")
         self.status.configure(text="   ·   ".join(parts), fg=(C_ACCENT if (self.a and self.b and not ov) else C_DIM))
 
     # ---------- 时间轴范围
