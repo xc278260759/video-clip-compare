@@ -18,6 +18,7 @@ import time
 import ctypes
 import tkinter as tk
 from tkinter import filedialog, messagebox
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -151,12 +152,57 @@ class Clip(object):
         self.w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         self.h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
         self.duration = (self.total / self.fps) if self.total > 0 else 0.0
+        # 有些手机/录屏文件是可变帧率，容器里的平均 fps 与实际时长对不上，
+        # 按 fps 换算会把播放速度整体放快或放慢。这里探测真实时长，
+        # 两者差异明显时改为按时长比例取帧，保证 1x 速度。
+        self._by_duration = False
+        try:
+            real_dur = self._probe_duration()
+            if real_dur and self.duration > 0:
+                if abs(real_dur - self.duration) > max(0.2, self.duration * 0.03):
+                    self.duration = real_dur
+                    self._by_duration = True
+        except Exception:
+            pass
         self._last_idx = -1
         self._last_frame = None
+
+    def _probe_duration(self):
+        """用容器时间戳探测真实时长（秒），失败返回 0。
+
+        部分后端不支持 POS_MSEC，此时保持按 fps 的旧算法。
+        """
+        if self.total <= 0:
+            return 0.0
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.total - 1)
+        ok, _ = self.cap.read()
+        dur = 0.0
+        if ok:
+            dur = float(self.cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0) / 1000.0
+            if dur <= 0:
+                dur = (self.total - 1) / self.fps
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        self._last_idx = -1
+        self._last_frame = None
+        return dur
 
     @property
     def name(self):
         return os.path.basename(self.path)
+
+    def frame_index(self, t):
+        """当前时间对应的帧号（不读取画面），越界返回 None。用于判断是否需要重绘。"""
+        tol = 1.0 / max(1.0, self.fps)
+        if t < -tol or (self.duration > 0 and t > self.duration + tol):
+            return None
+        if self.total <= 0:
+            return None
+        if self._by_duration:
+            frac = max(0.0, min(1.0, t / self.duration))
+            idx = int(round(frac * (self.total - 1)))
+        else:
+            idx = int(round(t * self.fps))
+        return max(0, min(idx, self.total - 1))
 
     def frame_at(self, t):
         """按片内时间取一帧（BGR）。越界返回 None。"""
@@ -165,11 +211,18 @@ class Clip(object):
             return None
         if self.total <= 0:
             return None
-        idx = int(round(t * self.fps))
-        idx = max(0, min(idx, self.total - 1))
+        idx = self.frame_index(t)
+        if idx is None:
+            return None
         if idx == self._last_idx and self._last_frame is not None:
             return self._last_frame
-        if idx != self._last_idx + 1:
+        gap = idx - self._last_idx
+        if gap > 1 and gap <= 12:
+            # 小幅跳帧用 grab 顺序丢弃，比 seek 到关键帧再解码便宜得多
+            for _ in range(gap - 1):
+                if not self.cap.grab():
+                    break
+        elif idx != self._last_idx + 1:
             self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ok, frame = self.cap.read()
         if not ok or frame is None:
@@ -232,6 +285,12 @@ class ImageClip(object):
             return None
         return self.frame
 
+    def frame_index(self, t):
+        tol = 1.0 / self.fps
+        if t < -tol or t > self.duration + tol:
+            return None
+        return 0
+
     def thumb(self, height=26):
         h, w = self.frame.shape[:2]
         nw = max(1, int(w * (height / float(h))))
@@ -261,14 +320,17 @@ def fit_into(img, W, H):
     return canvas
 
 
-def _place(canvas, img, scale, cx, cy):
+def _place(canvas, img, scale, cx, cy, fast=False):
     """把 img 按 scale 缩放后，以 (cx, cy) 为中心贴到 canvas，超出部分裁掉。"""
     if img is None:
         return
     ih, iw = img.shape[:2]
     nw = max(1, int(round(iw * scale)))
     nh = max(1, int(round(ih * scale)))
-    interp = cv2.INTER_AREA if scale <= 1.0 else cv2.INTER_LINEAR
+    if fast:
+        interp = cv2.INTER_LINEAR
+    else:
+        interp = cv2.INTER_AREA if scale <= 1.0 else cv2.INTER_LINEAR
     resized = cv2.resize(img, (nw, nh), interpolation=interp)
     x0 = int(round(cx - nw / 2.0))
     y0 = int(round(cy - nh / 2.0))
@@ -279,36 +341,55 @@ def _place(canvas, img, scale, cx, cy):
     canvas[Y0:Y1, X0:X1] = resized[Y0 - y0:Y1 - y0, X0 - x0:X1 - x0]
 
 
-def compose(a_img, b_img, mode, wipe, alpha, W, H, zoom=None):
+def compose(a_img, b_img, mode, wipe, alpha, W, H, zoom=None, align=False, fast=False):
     """把 A/B 两帧合成为一张画布。
 
-    缩放与对齐以 A 为基准：zoom=None 表示“适合”（按 A 的尺寸缩放到窗口内），
-    其余为倍率（1.0=100%，A 的像素与画布 1:1）。B 与 A 同心对齐。
+    zoom=None 表示“适合”：并排时每路各自缩放到自己的半屏，
+    叠化/划像/差值时两路取同一缩放，保证都不溢出、内容仍对齐。
+    其余为倍率（1.0=100%，1 像素对 1 像素），两路共用同一倍率。
+    align=True 为“前置对齐”：以 A 的显示宽度为基准，把 B 缩放到同宽
+    （只影响窗口显示，不改源文件），高度按自身比例，超出部分裁掉。
     """
     base = a_img if a_img is not None else b_img
     if base is None:
         return np.zeros((H, W, 3), np.uint8)
-    bw, bh = base.shape[1], base.shape[0]
 
-    def fit_scale(rw, rh):
+    def fit_of(img, rw, rh):
+        if img is None:
+            return None
+        return min(rw / float(img.shape[1]), rh / float(img.shape[0]))
+
+    def common_scale(rw, rh):
+        """取能同时容纳现有两路的最小缩放，谁都不会被裁掉。"""
         if zoom:
             return float(zoom)
-        return min(rw / float(bw), rh / float(bh))
+        vals = [v for v in (fit_of(a_img, rw, rh), fit_of(b_img, rw, rh)) if v]
+        return min(vals) if vals else 1.0
 
     if mode == "side":
         half = W // 2
-        s = fit_scale(half, H)
         out = np.zeros((H, W, 3), np.uint8)
-        _place(out, a_img, s, half / 2.0, H / 2.0)
-        _place(out, b_img, s, half + (W - half) / 2.0, H / 2.0)
+        if align and a_img is not None and b_img is not None:
+            sa = fit_of(a_img, half, H)
+            sb = (a_img.shape[1] * sa) / float(b_img.shape[1])
+        else:
+            # 每路独立“适合”各自半屏：分辨率不同的两个视频在画面上占同样大
+            sa = fit_of(a_img, half, H) or 1.0
+            sb = fit_of(b_img, half, H) or 1.0
+        _place(out, a_img, sa, half / 2.0, H / 2.0, fast)
+        _place(out, b_img, sb, half + (W - half) / 2.0, H / 2.0, fast)
         cv2.line(out, (half, 0), (half, H - 1), (60, 60, 60), 1)
         return out
 
-    s = fit_scale(W, H)
+    if align and a_img is not None and b_img is not None:
+        sa = fit_of(a_img, W, H) * (zoom or 1.0)
+        sb = (a_img.shape[1] * sa) / float(b_img.shape[1])
+    else:
+        sa = sb = common_scale(W, H)
     A = np.zeros((H, W, 3), np.uint8)
-    _place(A, a_img, s, W / 2.0, H / 2.0)
+    _place(A, a_img, sa, W / 2.0, H / 2.0, fast)
     B = np.zeros((H, W, 3), np.uint8)
-    _place(B, b_img, s, W / 2.0, H / 2.0)
+    _place(B, b_img, sb, W / 2.0, H / 2.0, fast)
 
     if a_img is None and b_img is None:
         return A
@@ -364,9 +445,22 @@ class App(object):
         self.drag_x = 0
         self.drag_value = 0.0
         self.last_tick = time.time()
+        self._wall0 = time.perf_counter()
+        self._t0 = 0.0
         self._tl_last = 0.0
         self.thumb_a = None
         self.thumb_b = None
+        self.photo = None
+        self._photo_wh = (0, 0)
+        self._play_key = None
+        # A/B 两路解码并行：OpenCV read 会释放 GIL，4K 双路能省近一半取帧时间
+        self._pool = ThreadPoolExecutor(max_workers=2)
+        try:
+            # 把系统定时器精度提到 1ms，after() 才能按帧间隔准点调度
+            ctypes.windll.winmm.timeBeginPeriod(1)
+            self._timer_res = True
+        except Exception:
+            self._timer_res = False
         self.build_ui()
         self.root.after(15, self._tick)
 
@@ -418,7 +512,15 @@ class App(object):
                                        command=self.on_view)
         self.view_menu.configure(bg=C_BG2, fg=C_FG, activebackground="#333333", activeforeground=C_FG,
                                  relief="flat", bd=0, highlightthickness=0, font=FONT_S, width=5)
-        self.view_menu.pack(side="left", padx=(0, 12))
+        self.view_menu.pack(side="left", padx=(0, 8))
+
+        self.align_var = tk.BooleanVar(value=False)
+        self.align_chk = tk.Checkbutton(top, text="前置对齐", variable=self.align_var,
+                                        command=self.on_align, bg=C_BG, fg=C_FG,
+                                        selectcolor=C_BG2, activebackground=C_BG,
+                                        activeforeground=C_FG, font=FONT_S,
+                                        highlightthickness=0, bd=0, cursor="hand2")
+        self.align_chk.pack(side="left", padx=(0, 12))
 
         tk.Label(top, text="透明度", bg=C_BG, fg=C_DIM, font=FONT_S).pack(side="left", padx=(0, 2))
         self.alpha_var = tk.DoubleVar(value=50)
@@ -726,16 +828,30 @@ class App(object):
     def render(self):
         if self.view_w < 2 or self.view_h < 2:
             return
-        a_img = self.a.frame_at(self.t - self.a_start) if self.a else None
-        b_img = self.b.frame_at(self.t - self.b_start) if self.b else None
-        img = compose(a_img, b_img, self.mode, self.wipe, self.alpha, self.view_w, self.view_h, self.zoom)
+        fa = self._pool.submit(self.a.frame_at, self.t - self.a_start) if self.a else None
+        fb = self._pool.submit(self.b.frame_at, self.t - self.b_start) if self.b else None
+        try:
+            a_img = fa.result() if fa else None
+        except Exception:
+            a_img = None
+        try:
+            b_img = fb.result() if fb else None
+        except Exception:
+            b_img = None
+        img = compose(a_img, b_img, self.mode, self.wipe, self.alpha, self.view_w, self.view_h,
+                      self.zoom, self.align_var.get(), fast=self.playing)
         pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-        self.photo = ImageTk.PhotoImage(pil)
         c = self.screen
-        if c.find_withtag("img"):
-            c.itemconfigure("img", image=self.photo)
+        if self.photo is None or self._photo_wh != (self.view_w, self.view_h):
+            self.photo = ImageTk.PhotoImage(pil)
+            self._photo_wh = (self.view_w, self.view_h)
+            if c.find_withtag("img"):
+                c.itemconfigure("img", image=self.photo)
+            else:
+                c.create_image(0, 0, image=self.photo, anchor="nw", tags="img")
         else:
-            c.create_image(0, 0, image=self.photo, anchor="nw", tags="img")
+            # 复用同一个 Tk 图片对象，避免每帧重建（播放流畅度的关键）
+            self.photo.paste(pil)
         fps = self.a.fps if self.a else (self.b.fps if self.b else 25)
         self.tc_label.configure(text=fmt_tc(self.t, fps))
 
@@ -951,12 +1067,16 @@ class App(object):
         if self.playing:
             self.playing = False
             self.play_btn.configure(text="▶ 播放")
+            self._play_key = None
+            self.render()      # 暂停后按高质量插值重绘当前帧
         else:
             r = self.play_range()
             if r and (self.t < r[0] or self.t >= r[1]):
                 self.t = r[0]
             self.playing = True
-            self.last_tick = time.time()
+            self._play_key = None
+            self._wall0 = time.perf_counter()
+            self._t0 = self.t
             self.play_btn.configure(text="⏸ 暂停")
 
     def step(self, n):
@@ -973,19 +1093,35 @@ class App(object):
 
     def _tick(self):
         if self.playing:
-            now = time.time()
-            dt = now - self.last_tick
-            self.last_tick = now
+            start = time.perf_counter()
+            now = start
+            # 以播放起点为锚：卡顿或掉帧后不会累积误差，两路始终按同一秒数走
+            t = self._t0 + (now - self._wall0)
             r = self.play_range()
             if r:
-                self.t += dt
-                if self.t >= r[1]:
-                    self.t = r[0]
-            self.render()
-            if now - self._tl_last > 0.12:
-                self._tl_last = now
+                if t >= r[1]:
+                    t = r[0]
+                    self._t0 = t
+                    self._wall0 = now
+                self.t = max(r[0], t)
+            wall = time.time()
+            ia = self.a.frame_index(self.t - self.a_start) if self.a else None
+            ib = self.b.frame_index(self.t - self.b_start) if self.b else None
+            key = (ia, ib, self.view_w, self.view_h)
+            # 帧号没变就不重绘：视频 24/30fps 时能省掉一半以上的无效渲染
+            if key != self._play_key:
+                self._play_key = key
+                self.render()
+            if wall - self._tl_last > 0.12:
+                self._tl_last = wall
                 self.draw_timeline()
-        self.root.after(15, self._tick)
+            # 按目标帧率扣除本次渲染耗时再排下一次，避免固定 15ms 叠加导致实际只有 20fps
+            fps = max(self.a.fps if self.a else 0, self.b.fps if self.b else 0, 24)
+            interval = 1000.0 / min(max(fps, 24), 60)
+            delay = max(1, int(round(interval - (time.perf_counter() - start) * 1000)))
+        else:
+            delay = 15
+        self.root.after(delay, self._tick)
 
     def on_mode(self, label):
         for key, name in MODES:
@@ -1000,6 +1136,9 @@ class App(object):
         self.zoom = self.VIEW_ZOOM.get(label)
         self.render()
 
+    def on_align(self):
+        self.render()
+
     def on_alpha(self, value):
         self.alpha = float(value) / 100.0
         if self.mode == "overlay":
@@ -1011,6 +1150,15 @@ class App(object):
             self.a.close()
         if self.b:
             self.b.close()
+        try:
+            self._pool.shutdown(wait=False)
+        except Exception:
+            pass
+        if self._timer_res:
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
         self.root.destroy()
 
 
