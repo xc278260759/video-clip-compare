@@ -13,8 +13,11 @@
 """
 
 import os
+import re
 import sys
 import time
+import threading
+import collections
 import ctypes
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -33,6 +36,80 @@ VIDEO_FILTER = [
     ("图片文件", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
     ("所有文件", "*.*"),
 ]
+
+SEQ_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
+_FRAME_RE = re.compile(r"^(.*?)(\d+)(\D*)$")
+
+
+def _frame_parts(filename):
+    """把 bty.1001.exr 拆成（前缀, 编号, 后缀, 扩展名）；没有编号返回 None。"""
+    root, ext = os.path.splitext(filename)
+    m = _FRAME_RE.match(root)
+    if not m:
+        return None
+    return (m.group(1), int(m.group(2)), m.group(3), ext.lower())
+
+
+def find_sequence(path):
+    """从选中的帧文件或文件夹找出最长的一条连续编号序列。
+
+    返回按编号排序的帧路径列表；不成序列返回空列表。
+    只认编号连续（步长 1）的同前缀、同后缀、同扩展名图片。
+    """
+    is_dir = os.path.isdir(path)
+    folder = path if is_dir else os.path.dirname(path)
+    want = None if is_dir else _frame_parts(os.path.basename(path))
+    if (not is_dir) and (not want or want[3] not in SEQ_EXT):
+        return []
+
+    groups = {}
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    for fn in names:
+        parts = _frame_parts(fn)
+        if not parts or parts[3] not in SEQ_EXT:
+            continue
+        prefix, num, suffix, ext = parts
+        if want is not None and (prefix, suffix, ext) != (want[0], want[2], want[3]):
+            continue
+        groups.setdefault((prefix, suffix, ext), []).append((num, os.path.join(folder, fn)))
+
+    best = []
+    for key, items in groups.items():
+        items.sort(key=lambda it: it[0])
+        run = [items[0]]
+        best_run = run
+        for prev, cur in zip(items, items[1:]):
+            if cur[0] == prev[0] + 1:
+                run.append(cur)
+            else:
+                run = [cur]
+            if len(run) > len(best_run):
+                best_run = run
+        if want is not None:
+            # 选中某一帧时，只认包含这一帧的那段连续编号
+            hit = [r for r in [best_run] if any(n == want[1] for n, _ in r)]
+            if not hit:
+                # best_run 可能不是包含目标帧的那段，重新按目标帧向两边扩
+                idx = [i for i, (n, _) in enumerate(items) if n == want[1]]
+                if not idx:
+                    continue
+                i = idx[0]
+                lo = i
+                while lo > 0 and items[lo - 1][0] + 1 == items[lo][0]:
+                    lo -= 1
+                hi = i
+                while hi + 1 < len(items) and items[hi][0] + 1 == items[hi + 1][0]:
+                    hi += 1
+                best_run = items[lo:hi + 1]
+            if len(best_run) > len(best):
+                best = [p for _, p in best_run]
+        elif len(best_run) > len(best):
+            best = [p for _, p in best_run]
+    return best if len(best) >= 2 else []
+
 
 C_BG = "#1e1e1e"
 C_BG2 = "#252525"
@@ -302,6 +379,284 @@ class ImageClip(object):
         pass
 
 
+class SequenceClip(object):
+    """一路图片序列：按连续编号的帧文件当视频播放。
+
+    选中序列中的任意一帧（或拖入整个文件夹）即可载入整条序列。
+    只支持 PNG/JPG/JPEG/BMP/TIF/TIFF/WEBP，不支持 EXR。
+
+    单帧解码是瓶颈（4K PNG 一帧几十到上百毫秒），实时按需解码必然跟不上，
+    所以这里做四件事：
+      1. 按当前显示宽度解码缓存，避免把 4K 原图全量塞进内存；
+      2. 后台线程提前读后面的帧，播放时命中缓存即可；
+      3. 装得下就整条预载，加载完后台把全部帧读进内存，之后播放完全不碰磁盘；
+      4. LRU 控制内存上限，缓存满了淘汰最旧的。
+    """
+
+    is_image = False
+    is_sequence = True
+    CACHE_MAX_BYTES = 320 * 1024 * 1024
+    AHEAD = 40
+    PRELOAD_RATIO = 0.9      # 整条预载最多占上限的九成，留余量避免播放时被自己挤掉
+    PRELOAD_CAP = 2 * 1024 * 1024 * 1024   # 预载封顶 2GB（还会按物理内存比例再收一次）
+
+    @staticmethod
+    def _mem_total():
+        """物理内存总字节数（Windows），取不到就按 8GB 估。"""
+        try:
+            class MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            ms = MS()
+            ms.dwLength = ctypes.sizeof(MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return int(ms.ullTotalPhys)
+        except Exception:
+            pass
+        return 8 * 1024 * 1024 * 1024
+
+    def _preload_limit(self):
+        """单轨整条预载允许用多少内存：物理内存的 6%（两轨合起来约 12%），
+        不低于缓存上限，不超过 2GB。"""
+        return max(self.CACHE_MAX_BYTES, min(int(self._mem_total() * 0.06), self.PRELOAD_CAP))
+
+    def __init__(self, paths, fps=25.0):
+        self.paths = list(paths)
+        if not self.paths:
+            raise IOError("序列为空")
+        self.path = self.paths[0]
+        self.fps = float(fps) or 25.0
+        self.total = len(self.paths)
+        self.duration = self.total / self.fps
+        self._last_idx = -1
+        self._last_frame = None
+        self.w = self.h = 0
+        self._cache = collections.OrderedDict()
+        self._bytes = 0
+        self.cache_limit = self.CACHE_MAX_BYTES
+        self._lock = threading.Lock()
+        self._inflight = set()
+        self._target_w = 0
+        self._closed = False
+        self._preloading = False
+        self._preloaded = False
+        self._allow_prefetch = False
+        self._gen = 0
+        self.last_preload = ""      # 给状态栏看的一句话
+        self._reader = ThreadPoolExecutor(max_workers=4)
+        try:
+            im = self._decode(self.paths[0])
+        except Exception as e:
+            raise IOError("无法读取序列首帧：%s" % e)
+        self.h, self.w = im.shape[:2]
+
+    @property
+    def name(self):
+        return "%s（序列 %d 帧）" % (os.path.basename(self.paths[0]), self.total)
+
+    @staticmethod
+    def _decode(path, target_w=0):
+        """解码一帧并按目标宽度缩放。
+
+        OpenCV 解码比 PIL 快约三分之一（4K PNG：60ms vs 97ms），
+        用 imdecode 读字节以兼容中文路径；万一 OpenCV 读不了再回退 PIL。
+        """
+        img = None
+        try:
+            buf = np.fromfile(path, dtype=np.uint8)
+            if buf.size:
+                img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        except Exception:
+            img = None
+        if img is None:
+            im = Image.open(path)
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            rgb = np.asarray(im)
+            img = np.ascontiguousarray(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        if target_w and img.shape[1] > target_w * 1.05:
+            ratio = target_w / float(img.shape[1])
+            img = cv2.resize(img, (int(target_w), max(1, int(round(img.shape[0] * ratio)))),
+                             interpolation=cv2.INTER_AREA)
+        return img
+
+    def set_target(self, width):
+        """按显示宽度决定缓存分辨率；尺寸变化明显时清空重建。"""
+        width = int(width or 0)
+        if width <= 0:
+            return
+        if self._target_w and abs(width - self._target_w) <= max(8, self._target_w * 0.1):
+            return
+        self._target_w = width
+        self._allow_prefetch = True
+        with self._lock:
+            self._cache.clear()
+            self._bytes = 0
+            self._inflight.clear()
+            self._gen += 1                # 让正在跑的预载线程自己退出
+        self._preloading = False          # 旧线程的 finally 会因 gen 不符而跳过
+        self._preloaded = False
+        self.cache_limit = self.CACHE_MAX_BYTES
+        self.last_preload = ""
+        self._last_idx = -1
+        self._last_frame = None
+
+    def _est_total_bytes(self, width):
+        """整条序列按 width 解码后大约占多少内存。"""
+        if width <= 0 or self.w <= 0:
+            return 0
+        th = max(1, int(round(self.h * width / float(self.w))))
+        return self.total * width * th * 3
+
+    def maybe_preload(self):
+        """装得下就把整条序列读进内存；只启动一次，尺寸变了会重新判断。"""
+        if self._preloading or self._preloaded or self._closed or self._target_w <= 0:
+            return
+        est = self._est_total_bytes(self._target_w)
+        if est <= 0:
+            return
+        limit = self._preload_limit()
+        if est > limit * self.PRELOAD_RATIO:
+            self._preloaded = True       # 装不下，不再反复估算，走窗口预读
+            self.last_preload = "序列过大（约 %dMB），按窗口预读" % (est // 1048576)
+            return
+        # 预载期间把淘汰上限提上来，否则读到后面前面的帧会被自己挤掉
+        self.cache_limit = max(self.cache_limit, int(est * 1.05))
+        self._preloading = True
+        self.last_preload = "预载中 约 %dMB" % (est // 1048576)
+        gen = self._gen
+        threading.Thread(target=self._full_preload, args=(gen,), daemon=True).start()
+
+    def _full_preload(self, gen):
+        done = 0
+        try:
+            for i in range(self.total):
+                if self._closed or gen != self._gen:
+                    return
+                with self._lock:
+                    hit = i in self._cache
+                    busy = i in self._inflight
+                    if not hit and not busy:
+                        self._inflight.add(i)
+                if not hit and not busy:
+                    self._prefetch_one(i)
+                done += 1
+                # 让出一点时间给播放线程，别让首遍播放被预载拖慢
+                if done % 4 == 0:
+                    time.sleep(0.001)
+            if gen == self._gen and not self._closed:
+                self._preloaded = True
+                self.last_preload = "已整条预载 %d 帧" % self.total
+        finally:
+            if gen == self._gen:
+                self._preloading = False
+
+    def preload_progress(self):
+        with self._lock:
+            return len(self._cache), self.total
+
+    def set_fps(self, fps):
+        fps = float(fps)
+        if fps <= 0:
+            return
+        self.fps = fps
+        self.duration = self.total / self.fps
+
+    def frame_index(self, t):
+        if t < -1.0 / self.fps or t > self.duration + 1.0 / self.fps:
+            return None
+        idx = int(round(t * self.fps))
+        return max(0, min(idx, self.total - 1))
+
+    def _store(self, idx, frame):
+        if frame is None:
+            return
+        nbytes = int(frame.nbytes)
+        with self._lock:
+            old = self._cache.pop(idx, None)
+            if old is not None:
+                self._bytes -= old.nbytes
+            self._cache[idx] = frame
+            self._bytes += nbytes
+            while self._bytes > self.cache_limit and len(self._cache) > 1:
+                _, dead = self._cache.popitem(last=False)
+                self._bytes -= dead.nbytes
+
+    def _prefetch_one(self, idx):
+        try:
+            if self._closed:
+                return
+            frame = self._decode(self.paths[idx], self._target_w)
+            self._store(idx, frame)
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._inflight.discard(idx)
+
+    def _prefetch(self, idx):
+        # 还没定缓存尺寸时别预读，否则会按原图尺寸解码，4K 一帧 24MB 直接吃满内存
+        if self._closed or not self._allow_prefetch or self._target_w <= 0:
+            return
+        hi = min(idx + 1 + self.AHEAD, self.total)
+        for k in range(idx + 1, hi):
+            with self._lock:
+                if k in self._cache or k in self._inflight:
+                    continue
+                self._inflight.add(k)
+            try:
+                self._reader.submit(self._prefetch_one, k)
+            except Exception:
+                with self._lock:
+                    self._inflight.discard(k)
+                break
+
+    def frame_at(self, t):
+        idx = self.frame_index(t)
+        if idx is None:
+            return None
+        if idx == self._last_idx and self._last_frame is not None:
+            return self._last_frame
+        with self._lock:
+            frame = self._cache.get(idx)
+            if frame is not None:
+                self._cache.move_to_end(idx)
+        if frame is None:
+            try:
+                frame = self._decode(self.paths[idx], self._target_w)
+            except Exception:
+                return None
+            self._store(idx, frame)
+        self._last_idx = idx
+        self._last_frame = frame
+        self._prefetch(idx)
+        return frame
+
+    def thumb(self, height=26):
+        frame = self.frame_at(0)
+        if frame is None:
+            return None
+        h, w = frame.shape[:2]
+        nw = max(1, int(w * (height / float(h))))
+        nw = min(nw, 120)
+        img = cv2.resize(frame, (nw, height), interpolation=cv2.INTER_AREA)
+        return Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+
+    def close(self):
+        self._closed = True
+        self._last_frame = None
+        try:
+            self._reader.shutdown(wait=False)
+        except Exception:
+            pass
+        with self._lock:
+            self._cache.clear()
+            self._bytes = 0
+            self._inflight.clear()
+
+
 def fit_into(img, W, H):
     """等比缩放并居中到 W×H 黑底画布"""
     canvas = np.zeros((H, W, 3), np.uint8)
@@ -327,11 +682,14 @@ def _place(canvas, img, scale, cx, cy, fast=False):
     ih, iw = img.shape[:2]
     nw = max(1, int(round(iw * scale)))
     nh = max(1, int(round(ih * scale)))
-    if fast:
-        interp = cv2.INTER_LINEAR
+    if nw == iw and nh == ih:
+        resized = img          # 已经是对齐尺寸，省一次全幅 resize
     else:
-        interp = cv2.INTER_AREA if scale <= 1.0 else cv2.INTER_LINEAR
-    resized = cv2.resize(img, (nw, nh), interpolation=interp)
+        if fast:
+            interp = cv2.INTER_LINEAR
+        else:
+            interp = cv2.INTER_AREA if scale <= 1.0 else cv2.INTER_LINEAR
+        resized = cv2.resize(img, (nw, nh), interpolation=interp)
     x0 = int(round(cx - nw / 2.0))
     y0 = int(round(cy - nh / 2.0))
     X0, Y0 = max(0, x0), max(0, y0)
@@ -453,6 +811,10 @@ class App(object):
         self.photo = None
         self._photo_wh = (0, 0)
         self._play_key = None
+        self._fps_marks = []
+        self._fps_last = 0.0
+        self._preload_state = []
+        self.fps_label = None
         # A/B 两路解码并行：OpenCV read 会释放 GIL，4K 双路能省近一半取帧时间
         self._pool = ThreadPoolExecutor(max_workers=2)
         try:
@@ -463,6 +825,7 @@ class App(object):
             self._timer_res = False
         self.build_ui()
         self.root.after(15, self._tick)
+        self.root.after(600, self._poll_preload)
 
     # ---------- 界面
     def build_ui(self):
@@ -520,7 +883,15 @@ class App(object):
                                         selectcolor=C_BG2, activebackground=C_BG,
                                         activeforeground=C_FG, font=FONT_S,
                                         highlightthickness=0, bd=0, cursor="hand2")
-        self.align_chk.pack(side="left", padx=(0, 12))
+        self.align_chk.pack(side="left", padx=(0, 8))
+
+        tk.Label(top, text="序列帧率", bg=C_BG, fg=C_DIM, font=FONT_S).pack(side="left", padx=(0, 2))
+        self.seq_fps_var = tk.StringVar(value="25")
+        self.seq_fps_menu = tk.OptionMenu(top, self.seq_fps_var, "23.976", "24", "25", "30", "60",
+                                          command=self.on_seq_fps)
+        self.seq_fps_menu.configure(bg=C_BG2, fg=C_FG, activebackground="#333333", activeforeground=C_FG,
+                                    relief="flat", bd=0, highlightthickness=0, font=FONT_S, width=5)
+        self.seq_fps_menu.pack(side="left", padx=(0, 12))
 
         tk.Label(top, text="透明度", bg=C_BG, fg=C_DIM, font=FONT_S).pack(side="left", padx=(0, 2))
         self.alpha_var = tk.DoubleVar(value=50)
@@ -538,8 +909,12 @@ class App(object):
         self.tc_label = tk.Label(top, text="00:00:00", bg=C_BG, fg=C_FG, font=FONT_TC)
         self.tc_label.pack(side="left")
 
+        self.fps_label = tk.Label(top, text="FPS --", bg=C_BG, fg=C_DIM, font=FONT_S,
+                                  width=9, anchor="w")
+        self.fps_label.pack(side="left", padx=(10, 0))
+
         # 状态栏在最底，时间轴压在其上，画面占剩下的全部空间
-        self.status = tk.Label(root, text="把视频或图片拖进窗口：先 A，后 B（也可以点“打开 A / 打开 B”）",
+        self.status = tk.Label(root, text="把视频、图片或序列文件夹拖进窗口：先 A，后 B（也可选序列首帧）",
                                bg=C_BG, fg=C_DIM, font=FONT_S, anchor="w")
         self.status.pack(side="bottom", fill="x", padx=12, pady=(2, 6))
 
@@ -592,12 +967,19 @@ class App(object):
 
     def _take_files(self, paths):
         ok_ext = self.VID_EXT + self.IMG_EXT
-        vids = [p for p in paths if os.path.splitext(p)[1].lower() in ok_ext]
-        if not vids:
-            messagebox.showwarning(APP_NAME, "只支持视频或图片（PNG/JPG/BMP/TIF/WEBP）：\n" + "\n".join(
+        items = []
+        for p in paths:
+            if os.path.isdir(p):
+                if find_sequence(p):
+                    items.append(p)
+                continue
+            if os.path.splitext(p)[1].lower() in ok_ext:
+                items.append(p)
+        if not items:
+            messagebox.showwarning(APP_NAME, "只支持视频、图片或连续编号的图片序列：\n" + "\n".join(
                 os.path.basename(p) for p in paths[:5]))
             return
-        for p in vids:
+        for p in items:
             if not self.a:
                 self.load("a", p)
             elif not self.b:
@@ -705,24 +1087,38 @@ class App(object):
         dlg.geometry("%dx%d+%d+%d" % (w, h, fx, fy))
 
     def open_a(self):
-        p = filedialog.askopenfilename(title="选择 A（视频或图片）", filetypes=VIDEO_FILTER)
+        p = filedialog.askopenfilename(title="选择 A（视频 / 图片 / 序列首帧）", filetypes=VIDEO_FILTER)
         if p:
             self.load("a", p)
 
     def open_b(self):
-        p = filedialog.askopenfilename(title="选择 B（视频或图片）", filetypes=VIDEO_FILTER)
+        p = filedialog.askopenfilename(title="选择 B（视频 / 图片 / 序列首帧）", filetypes=VIDEO_FILTER)
         if p:
             self.load("b", p)
 
     def load(self, side, path):
         try:
-            if os.path.splitext(path)[1].lower() in self.IMG_EXT:
-                clip = ImageClip(path)
+            if os.path.isdir(path):
+                frames = find_sequence(path)
+                if not frames:
+                    raise IOError("文件夹里没有连续编号的图片序列")
+                clip = SequenceClip(frames)
+            elif os.path.splitext(path)[1].lower() in self.IMG_EXT:
+                frames = find_sequence(path)
+                clip = SequenceClip(frames) if frames else ImageClip(path)
             else:
                 clip = Clip(path)
         except Exception as e:
             messagebox.showerror(APP_NAME, "打开失败：\n%s" % e)
             return
+
+        # 序列帧率用工具栏设置（默认 25），不跟随另一轨，避免帧数被改短
+        if getattr(clip, "is_sequence", False):
+            try:
+                clip.set_fps(float(self.seq_fps_var.get()))
+            except Exception:
+                pass
+
         old = self.a if side == "a" else self.b
         if old:
             old.close()
@@ -774,10 +1170,14 @@ class App(object):
             parts.append("无重叠")
         if self.a and self.b:
             parts.append("B 偏移 %+.2fs" % (self.b_start - self.a_start))
+        notes = [c.last_preload for c in (self.a, self.b)
+                 if c is not None and getattr(c, "is_sequence", False) and c.last_preload]
+        if notes:
+            parts.append(" / ".join(dict.fromkeys(notes)))
         if self.a or self.b:
             parts.append("拖画面扫帧 · 抓红色把手移擦除线")
         else:
-            parts.append("把视频或图片拖进窗口：先 A，后 B")
+            parts.append("把视频、图片或序列拖进窗口：先 A，后 B")
         self.status.configure(text="   ·   ".join(parts), fg=(C_ACCENT if (self.a and self.b and not ov) else C_DIM))
 
     # ---------- 时间轴范围
@@ -828,6 +1228,13 @@ class App(object):
     def render(self):
         if self.view_w < 2 or self.view_h < 2:
             return
+        # 序列按显示宽度解码：并排时每轨只占半屏，别按整幅解，省一半以上解码与内存
+        tw = self.view_w // 2 if self.mode == "side" else self.view_w
+        tw = int(tw * (self.zoom or 1.0))
+        for c in (self.a, self.b):
+            if getattr(c, "is_sequence", False):
+                c.set_target(tw)
+                c.maybe_preload()
         fa = self._pool.submit(self.a.frame_at, self.t - self.a_start) if self.a else None
         fb = self._pool.submit(self.b.frame_at, self.t - self.b_start) if self.b else None
         try:
@@ -854,6 +1261,21 @@ class App(object):
             self.photo.paste(pil)
         fps = self.a.fps if self.a else (self.b.fps if self.b else 25)
         self.tc_label.configure(text=fmt_tc(self.t, fps))
+        self._sync_preload_status()
+
+    def _sync_preload_status(self):
+        cur = [(id(c), c.last_preload) for c in (self.a, self.b)
+               if c is not None and getattr(c, "is_sequence", False)]
+        if cur != self._preload_state:
+            self._preload_state = cur
+            self.refresh_status()
+
+    def _poll_preload(self):
+        self._sync_preload_status()
+        try:
+            self.root.after(600, self._poll_preload)
+        except Exception:
+            pass
 
     def draw_scrub(self):
         pass
@@ -1069,6 +1491,7 @@ class App(object):
             self.play_btn.configure(text="▶ 播放")
             self._play_key = None
             self.render()      # 暂停后按高质量插值重绘当前帧
+            self._reset_fps()
         else:
             r = self.play_range()
             if r and (self.t < r[0] or self.t >= r[1]):
@@ -1077,6 +1500,7 @@ class App(object):
             self._play_key = None
             self._wall0 = time.perf_counter()
             self._t0 = self.t
+            self._reset_fps()
             self.play_btn.configure(text="⏸ 暂停")
 
     def step(self, n):
@@ -1090,6 +1514,31 @@ class App(object):
                 self.t = r[1] if n < 0 else r[0]
         self.render()
         self.draw_timeline()
+
+    def _update_fps(self, now):
+        """按最近 1 秒的实际渲染帧数统计播放帧率，每 0.25 秒刷新一次文字。"""
+        cut = now - 1.0
+        marks = self._fps_marks
+        while marks and marks[0] < cut:
+            marks.pop(0)
+        if now - self._fps_last < 0.25:
+            return
+        self._fps_last = now
+        val = len(marks) if marks else 0
+        # 有效上限是两轨中较低的那个帧率：帧号不变就不重绘，快的那轨带不来更多新画面
+        rates = [c.fps for c in (self.a, self.b) if c is not None and c.fps]
+        target = min(rates) if rates else 0
+        low = bool(target and val and val < target * 0.85)
+        text = "FPS %d" % val
+        if target:
+            text += " / %d" % int(round(target))
+        self.fps_label.configure(text=text, fg="#e0b050" if low else C_DIM)
+
+    def _reset_fps(self):
+        del self._fps_marks[:]
+        self._fps_last = 0.0
+        if self.fps_label is not None:
+            self.fps_label.configure(text="FPS --", fg=C_DIM)
 
     def _tick(self):
         if self.playing:
@@ -1112,9 +1561,11 @@ class App(object):
             if key != self._play_key:
                 self._play_key = key
                 self.render()
+                self._fps_marks.append(now)
             if wall - self._tl_last > 0.12:
                 self._tl_last = wall
                 self.draw_timeline()
+            self._update_fps(now)
             # 按目标帧率扣除本次渲染耗时再排下一次，避免固定 15ms 叠加导致实际只有 20fps
             fps = max(self.a.fps if self.a else 0, self.b.fps if self.b else 0, 24)
             interval = 1000.0 / min(max(fps, 24), 60)
@@ -1138,6 +1589,20 @@ class App(object):
 
     def on_align(self):
         self.render()
+
+    def on_seq_fps(self, label):
+        try:
+            fps = float(label)
+        except ValueError:
+            return
+        for clip in (self.a, self.b):
+            if getattr(clip, "is_sequence", False):
+                clip.set_fps(fps)
+        self._sync_image_duration()
+        self.fit_view()
+        self.refresh_status()
+        self.render()
+        self.draw_timeline()
 
     def on_alpha(self, value):
         self.alpha = float(value) / 100.0
